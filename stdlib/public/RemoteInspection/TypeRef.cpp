@@ -1677,13 +1677,14 @@ unsigned NominalTypeTrait::getDepth() const {
   return 0;
 }
 
-std::optional<GenericArgumentMap> TypeRef::getSubstMap() const {
+std::optional<GenericArgumentMap>
+TypeRef::getSubstMap(bool AllowNonConcrete) const {
   GenericArgumentMap Substitutions;
   switch (getKind()) {
     case TypeRefKind::Nominal: {
       auto Nom = cast<NominalTypeRef>(this);
       if (auto Parent = Nom->getParent())
-        return Parent->getSubstMap();
+        return Parent->getSubstMap(AllowNonConcrete);
       return GenericArgumentMap();
     }
     case TypeRefKind::BoundGeneric: {
@@ -1691,12 +1692,12 @@ std::optional<GenericArgumentMap> TypeRef::getSubstMap() const {
       auto Depth = BG->getDepth();
       unsigned Index = 0;
       for (auto Param : BG->getGenericParams()) {
-        if (!Param->isConcrete())
+        if (!AllowNonConcrete && !Param->isConcrete())
           return std::nullopt;
         Substitutions.insert({{Depth, Index++}, Param});
       }
       if (auto Parent = BG->getParent()) {
-        auto ParentSubs = Parent->getSubstMap();
+        auto ParentSubs = Parent->getSubstMap(AllowNonConcrete);
         if (!ParentSubs)
           return std::nullopt;
         Substitutions.insert(ParentSubs->begin(), ParentSubs->end());
@@ -1894,14 +1895,8 @@ thickenMetatypes(TypeRefBuilder &Builder, const TypeRef *TR) {
   return ThickenMetatype(Builder).visit(TR);
 }
 
-/// Returns true if the metatype of \p InstanceTR has an empty representation no
-/// matter how its type parameters are substituted. Like HasSingletonMetatype in
-/// SIL type lowering, only a type parameter, or a metatype of one, can have a
-/// non-empty representation that substitution must preserve. The metatype of a
-/// class is also non-empty, but TypeConverter handles it independently of the
-/// representation recorded in the MetatypeTypeRef.
-static bool
-hasSubstitutionIndependentSingletonMetatype(const TypeRef *InstanceTR) {
+bool swift::reflection::hasSubstitutionIndependentSingletonMetatype(
+    const TypeRef *InstanceTR) {
   if (isa<GenericTypeParameterTypeRef>(InstanceTR) ||
       isa<DependentMemberTypeRef>(InstanceTR))
     return false;
@@ -1915,20 +1910,21 @@ class TypeRefSubstitution
   : public TypeRefVisitor<TypeRefSubstitution, const TypeRef *> {
   TypeRefBuilder &Builder;
   GenericArgumentMap Substitutions;
+  bool AllowNonConcrete;
 
   std::vector<unsigned> ActivePackExpansions;
 
   /// Simplified variant of InFlightSubstitution::expandPackExpansionShape()
-  /// that only implements the case where the replacement packs are concrete,
-  /// that is, they do not contain more pack expansions. This will always be
-  /// true here, because even more generally, our "substitution maps" do not
-  /// contain type parameters.
+  /// that only implements the case where the replacement packs do not contain
+  /// more pack expansions. Returns false if they do, which can only happen
+  /// when substituting with AllowNonConcrete.
   template<typename Fn>
   bool expandPackExpansion(const PackExpansionTypeRef *origExpansion,
                            Fn handleComponent) {
     // Substitute the shape using the baseline substitutions, not the
     // current elementwise projections.
-    auto *substShape = origExpansion->getCount()->subst(Builder, Substitutions);
+    auto *substShape = origExpansion->getCount()->subst(Builder, Substitutions,
+                                                        AllowNonConcrete);
 
     auto *substPackShape = dyn_cast<PackTypeRef>(substShape);
     if (!substPackShape) {
@@ -1940,6 +1936,7 @@ class TypeRefSubstitution
     for (auto *substShapeElt : substPackShape->getElements()) {
       if (isa<PackExpansionTypeRef>(substShapeElt)) {
         DEBUG_LOG(fprintf(stderr, "Replacement pack cannot contain further expansions"));
+        ActivePackExpansions.pop_back();
         return false;
       }
 
@@ -1956,8 +1953,10 @@ class TypeRefSubstitution
 public:
   using TypeRefVisitor<TypeRefSubstitution, const TypeRef *>::visit;
 
-  TypeRefSubstitution(TypeRefBuilder &Builder, GenericArgumentMap Substitutions)
-      : Builder(Builder), Substitutions(Substitutions) {}
+  TypeRefSubstitution(TypeRefBuilder &Builder, GenericArgumentMap Substitutions,
+                      bool AllowNonConcrete = false)
+      : Builder(Builder), Substitutions(Substitutions),
+        AllowNonConcrete(AllowNonConcrete) {}
 
   const TypeRef *visitBuiltinTypeRef(const BuiltinTypeRef *B) {
     return B;
@@ -1991,6 +1990,9 @@ public:
           Labels.push_back(std::get<0>(NameElement));
           Elements.push_back(substElt);
         });
+        // Returning the original tuple keeps the PackExpansionTypeRef visible
+        // to callers (such as isStaticallyEmpty), which stop at pack expansions
+        // rather than substituting further into their inner parameters.
         if (!result)
           return T;
       } else {
@@ -2175,7 +2177,7 @@ public:
       return GTP;
 
     auto substType = found->second;
-    assert(substType->isConcrete());
+    assert(AllowNonConcrete || substType->isConcrete());
 
     if (!ActivePackExpansions.empty()) {
       auto *P = dyn_cast<PackTypeRef>(substType);
@@ -2223,7 +2225,7 @@ public:
         break;
 
       // If we didn't find the member type, check the superclass.
-      auto *Superclass = Builder.lookupSuperclass(SubstBase);
+      auto *Superclass = Builder.lookupSuperclass(SubstBase, AllowNonConcrete);
       if (Superclass == nullptr)
         break;
 
@@ -2240,14 +2242,14 @@ public:
                                                Protocol);
 
     // Likewise if we can't get the substitution map.
-    auto SubstMap = SubstBase->getSubstMap();
+    auto SubstMap = SubstBase->getSubstMap(AllowNonConcrete);
     if (!SubstMap)
       return Builder.createDependentMemberType(DM->getMember(),
                                                SubstBase,
                                                Protocol);
 
     // Apply base type substitutions to get the fully-substituted nested type.
-    auto *Subst = TypeWitness->subst(Builder, *SubstMap);
+    auto *Subst = TypeWitness->subst(Builder, *SubstMap, AllowNonConcrete);
 
     // Same as above.
     return thickenMetatypes(Builder, Subst);
@@ -2312,8 +2314,9 @@ public:
 };
 
 const TypeRef *TypeRef::subst(TypeRefBuilder &Builder,
-                              const GenericArgumentMap &Subs) const {
-  return TypeRefSubstitution(Builder, Subs).visit(this);
+                              const GenericArgumentMap &Subs,
+                              bool AllowNonConcrete) const {
+  return TypeRefSubstitution(Builder, Subs, AllowNonConcrete).visit(this);
 }
 
 bool TypeRef::deriveSubstitutions(GenericArgumentMap &Subs,

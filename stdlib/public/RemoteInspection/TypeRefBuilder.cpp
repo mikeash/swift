@@ -275,7 +275,8 @@ TypeRefBuilder::ReflectionTypeDescriptorFinder::lookupTypeWitness(
   return nullptr;
 }
 
-const TypeRef *TypeRefBuilder::lookupSuperclass(const TypeRef *TR) {
+const TypeRef *TypeRefBuilder::lookupSuperclass(const TypeRef *TR,
+                                                bool AllowNonConcrete) {
   const auto &FD = getFieldDescriptor(TR);
   if (FD == nullptr)
     return nullptr;
@@ -289,10 +290,10 @@ const TypeRef *TypeRefBuilder::lookupSuperclass(const TypeRef *TR) {
   if (!Unsubstituted)
     return nullptr;
 
-  auto SubstMap = TR->getSubstMap();
+  auto SubstMap = TR->getSubstMap(AllowNonConcrete);
   if (!SubstMap)
     return nullptr;
-  return Unsubstituted->subst(*this, *SubstMap);
+  return Unsubstituted->subst(*this, *SubstMap, AllowNonConcrete);
 }
 
 static std::optional<StringRef> FindOutermostModuleName(NodePointer Node) {
@@ -571,7 +572,8 @@ bool TypeRefBuilder::getFieldTypeRefs(
     bool IsIndirect = FD.isEnum() && Field->IsIndirectCase;
 
     auto FieldTI = FieldTypeInfo(FieldName.str(), FieldValue, Substituted,
-                                 IsIndirect, IsGeneric, Field->IsArtificial);
+                                 IsIndirect, IsGeneric, Field->IsArtificial,
+                                 Unsubstituted);
     Fields.push_back(FieldTI);
   }
   return true;

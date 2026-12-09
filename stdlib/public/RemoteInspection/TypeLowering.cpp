@@ -356,6 +356,16 @@ bool BorrowTypeInfo::Equals(const TypeInfo &Other) const {
 }
 
 BitMask ReferenceTypeInfo::getSpareBits(TypeConverter &TC, bool &hasAddrOnly) const {
+  if (getReferenceKind() == ReferenceKind::Weak) {
+    hasAddrOnly = true;
+    return BitMask::zeroMask(getSize());
+  }
+  if (getReferenceKind() == ReferenceKind::Unowned &&
+      TC.getBuilder().hasObjCInterop()) {
+    if (getReferenceCounting() != ReferenceCounting::Native)
+      hasAddrOnly = true;
+    return BitMask::zeroMask(getSize());
+  }
   auto mpePointerSpareBits = TC.getBuilder().getMultiPayloadEnumPointerMask();
   return BitMask(getSize(), mpePointerSpareBits);
 }
@@ -568,14 +578,24 @@ BitMask RecordTypeInfo::getSpareBits(TypeConverter &TC, bool &hasAddrOnly) const
   case RecordKind::ClassExistential: {
     // First pointer in a Class Existential is the class pointer
     // itself, which can be tagged or have other mysteries on 64-bit, so
-    // it exposes no spare bits from the first word there...
+    // it exposes no spare bits from the first word there.
     auto pointerBytes = TC.targetPointerSize();
+    if (!Fields.empty() && Fields[0].TR != nullptr) {
+      BitMask submask = Fields[0].TI.getSpareBits(TC, hasAddrOnly);
+      mask.andMask(submask, Fields[0].Offset);
+    } else {
+      mask.andMask(BitMask::zeroMask(pointerBytes), 0);
+    }
     if (pointerBytes == 8) {
       auto zeroPointerSizedMask = BitMask::zeroMask(pointerBytes);
       mask.andMask(zeroPointerSizedMask, 0);
     }
-    // Otherwise, it's the same as an Existential Metatype
-    SWIFT_FALLTHROUGH;
+    auto mpePointerSpareBits = TC.getBuilder().getMultiPayloadEnumPointerMask();
+    auto mpePointerSpareBitMask = BitMask(pointerBytes, mpePointerSpareBits);
+    for (int offset = pointerBytes; offset < (int)getSize(); offset += pointerBytes) {
+      mask.andMask(mpePointerSpareBitMask, offset);
+    }
+    return mask;
   }
   case RecordKind::ExistentialMetatype: {
     // All the pointers in an Existential Metatype expose spare bits...
@@ -628,19 +648,32 @@ bool ArrayTypeInfo::readExtraInhabitantIndex(
                                              extraInhabitantIndex);
 }
 
+// Matches BuiltinFixedArrayType::MaximumLoadableSize in include/swift/AST/Types.h.
+static constexpr intptr_t MaxLoadableFixedArraySize = 4096;
+
+// Only the first element of a fixed-size array contributes spare bits, along
+// with any padding out to its stride. The remaining elements hold values of
+// their own, so an enclosing enum can't put its tag there.
+static BitMask maskArraySpareBits(unsigned arraySize, unsigned elementStride,
+                                  const BitMask &elemMask) {
+  auto mask = BitMask::oneMask(arraySize);
+  mask.andMask(elemMask, 0);
+  if (arraySize > elementStride)
+    mask.andNotMask(BitMask::oneMask(arraySize - elementStride), elementStride);
+  return mask;
+}
+
 BitMask ArrayTypeInfo::getSpareBits(TypeConverter &TC, bool &hasAddrOnly) const {
   if (ElementCount == 0)
     return BitMask::zeroMask(getSize());
 
-  // Only the first element contributes spare bits, along with any padding out
-  // to its stride. The remaining elements hold values of their own, so an
-  // enclosing enum can't put its tag there.
-  auto mask = BitMask::oneMask(getSize());
-  mask.andMask(ElementTI->getSpareBits(TC, hasAddrOnly), 0);
-  unsigned elementStride = ElementTI->getStride();
-  if (getSize() > elementStride)
-    mask.andNotMask(BitMask::oneMask(getSize() - elementStride), elementStride);
-  return mask;
+  if (ElementCount > MaxLoadableFixedArraySize) {
+    hasAddrOnly = true;
+    return BitMask::zeroMask(getSize());
+  }
+
+  return maskArraySpareBits(getSize(), ElementTI->getStride(),
+                            ElementTI->getSpareBits(TC, hasAddrOnly));
 }
 
 class UnsupportedEnumTypeInfo: public EnumTypeInfo {
@@ -862,8 +895,12 @@ public:
       // With no non-payload cases the representation is exactly the payload's.
       if (getNumCases() == 1)
         return PayloadCase.TI.getSpareBits(TC, hasAddrOnly);
+      // Walk the payload to set `hasAddrOnly` correctly.
+      (void)PayloadCase.TI.getSpareBits(TC, hasAddrOnly);
       return BitMask::zeroMask(getSize());
     }
+    // Walk the payload to set `hasAddrOnly` correctly.
+    (void)PayloadCase.TI.getSpareBits(TC, hasAddrOnly);
     size_t tagSize = getSize() - payloadSize;
     auto mask = BitMask::oneMask(getSize());
     mask.keepOnlyMostSignificantBits(tagSize * 8); // Clear payload bits
@@ -958,7 +995,7 @@ public:
 //   case c((Int8, UInt8))
 // }
 //
-// // Generic enums (compiler doesn't have layout details)
+// // Generic enums with non-fixed layout (compiler doesn't have layout details)
 // enum Either<T,U>{
 //   case a(T)
 //   case b(U)
@@ -1112,12 +1149,8 @@ public:
 // bits in the payload.
 class MultiPayloadEnumTypeInfo: public EnumTypeInfo {
   BitMask spareBitsMask;
-  // "Effective" payload cases includes those with
-  // generic payload and non-generic cases that are
-  // statically known to have non-zero size.
-  // It does not include cases with payloads that are
-  // non-generic and zero-sized (these are treated as
-  // non-payload cases for many purposes).
+  // "Effective" payload cases excludes cases with statically empty payloads
+  // (these are treated as non-payload cases for layout purposes).
   unsigned NumEffectivePayloadCases;
 public:
   MultiPayloadEnumTypeInfo(unsigned Size, unsigned Alignment,
@@ -2310,6 +2343,285 @@ public:
   }
 };
 
+// The type of a struct's stored field or an enum's case payload, with the
+// enclosing type's generic arguments applied. TR is null for a payloadless
+// case.
+struct FieldTypeInContext {
+  const TypeRef *TR;
+  bool Indirect;
+};
+
+// Get the field or case types of the struct or enum \p TR, applying TR's
+// generic arguments, which may themselves contain type parameters. Returns
+// std::nullopt if a descriptor or mangled name can't be read, or if the record
+// count doesn't match \p ExpectedCount.
+static std::optional<std::vector<FieldTypeInContext>>
+getFieldTypesInContext(TypeRefBuilder &Builder, const TypeRef *TR,
+                       size_t ExpectedCount) {
+  auto FD = Builder.getFieldDescriptor(TR);
+  auto Subs = TR->getSubstMap(/*AllowNonConcrete=*/true);
+  if (!FD || !Subs)
+    return std::nullopt;
+  auto FieldRecords = FD->getFieldRecords();
+  if (FieldRecords.size() != ExpectedCount)
+    return std::nullopt;
+
+  std::vector<FieldTypeInContext> Result;
+  for (auto &Field : FieldRecords) {
+    if (!Field->HasMangledTypeName) {
+      Result.push_back({nullptr, Field->IsIndirectCase});
+      continue;
+    }
+    TypeRefBuilder::ScopedNodeFactoryCheckpoint checkpoint(&Builder);
+    auto *FieldTR = Builder.decodeMangledType(Field->getDemangledTypeName());
+    if (FieldTR && !FieldTR->isConcrete())
+      FieldTR = FieldTR->subst(Builder, *Subs, /*AllowNonConcrete=*/true);
+    if (!FieldTR)
+      return std::nullopt;
+    Result.push_back({FieldTR, Field->IsIndirectCase});
+  }
+  return Result;
+}
+
+// Given a type whose substituted TypeInfo has zero size, determine whether it
+// is also statically empty before generic substitution (matching IRGen's
+// `origArgTI->isKnownEmpty`). A case like `S<Void>` for `struct S<T> { var t: T }`
+// is only zero-sized after substitution and returns false; a case like
+// `struct Empty<T> {}` has no generic storage and returns true.
+// Reflection metadata does not record non-trivial `deinit` on empty ~Copyable
+// types or cross-module resilience, so those cases cannot be distinguished
+// from trivially destroyable fixed-layout empty types here.
+// Returns std::nullopt on recursion limit or invalid/missing metadata.
+static std::optional<bool> isStaticallyEmpty(const TypeRef *UnsubstitutedTR,
+                                             const TypeInfo *SubstitutedTI,
+                                             TypeConverter &TC,
+                                             int Depth = 0) {
+  if (Depth > remote::defaultTypeRecursionLimit || !UnsubstitutedTR ||
+      !SubstitutedTI)
+    return std::nullopt;
+  // A concrete type with zero substituted size is unconditionally empty.
+  if (UnsubstitutedTR->isConcrete())
+    return true;
+  // An uninstantiated type parameter, associated type, or pack expansion may
+  // be non-empty for other substitutions.
+  if (isa<GenericTypeParameterTypeRef>(UnsubstitutedTR) ||
+      isa<DependentMemberTypeRef>(UnsubstitutedTR) ||
+      isa<PackExpansionTypeRef>(UnsubstitutedTR))
+    return false;
+
+  // A metatype like `S<T>.Type` is thin, and so empty, unless its instance type
+  // is a type parameter.
+  if (auto *M = dyn_cast<MetatypeTypeRef>(UnsubstitutedTR))
+    return !M->wasAbstract() &&
+           hasSubstitutionIndependentSingletonMetatype(M->getInstanceType());
+
+  // A tuple is statically empty iff it has no pack expansions and every
+  // element is statically empty.
+  if (auto *TTR = dyn_cast<TupleTypeRef>(UnsubstitutedTR)) {
+    for (auto *Elem : TTR->getElements()) {
+      if (isa<PackExpansionTypeRef>(Elem))
+        return false;
+    }
+    auto *RTI = dyn_cast<RecordTypeInfo>(SubstitutedTI);
+    if (!RTI || RTI->getRecordKind() != RecordKind::Tuple ||
+        TTR->getElements().size() != RTI->getFields().size())
+      return std::nullopt;
+    for (size_t i = 0; i < TTR->getElements().size(); ++i) {
+      auto empty = isStaticallyEmpty(TTR->getElements()[i],
+                                     &RTI->getFields()[i].TI, TC, Depth + 1);
+      if (!empty)
+        return std::nullopt;
+      if (!*empty)
+        return false;
+    }
+    return true;
+  }
+
+  // A FixedArray has size count * elementStride (with elementStride >= 1), so
+  // it is statically empty iff its count is a known constant <= 0.
+  if (isa<ArrayTypeInfo>(SubstitutedTI)) {
+    auto *BA = dyn_cast<BuiltinFixedArrayTypeRef>(UnsubstitutedTR);
+    if (!BA)
+      return std::nullopt;
+    auto *SizeInt = dyn_cast<IntegerTypeRef>(BA->getSizeType());
+    if (!SizeInt)
+      return false;
+    return SizeInt->getValue() <= 0;
+  }
+
+  if (auto *BTI = dyn_cast<BorrowTypeInfo>(SubstitutedTI)) {
+    if (BTI->usesValueRepresentation()) {
+      auto *BB = dyn_cast<BuiltinBorrowTypeRef>(UnsubstitutedTR);
+      if (!BB)
+        return std::nullopt;
+      return isStaticallyEmpty(BB->getReferentType(),
+                               BTI->getReferentTypeInfo(), TC, Depth + 1);
+    }
+    return false;
+  }
+
+  auto &Builder = TC.getBuilder();
+
+  // A struct is statically empty iff all of its stored fields are statically
+  // empty, evaluated under the struct's own (possibly non-concrete) generic
+  // arguments.
+  if (auto *RTI = dyn_cast<RecordTypeInfo>(SubstitutedTI)) {
+    if (RTI->getRecordKind() != RecordKind::Struct)
+      return false;
+    auto FieldTypes = getFieldTypesInContext(Builder, UnsubstitutedTR,
+                                             RTI->getFields().size());
+    if (!FieldTypes)
+      return std::nullopt;
+    for (size_t i = 0; i < FieldTypes->size(); ++i) {
+      auto empty = isStaticallyEmpty((*FieldTypes)[i].TR,
+                                     &RTI->getFields()[i].TI, TC, Depth + 1);
+      if (!empty)
+        return std::nullopt;
+      if (!*empty)
+        return false;
+    }
+    return true;
+  }
+
+  // An enum is statically empty if it has no cases (uninhabited), or a single
+  // case that is either payloadless or has a non-indirect statically empty
+  // payload. Multi-case enums require a discriminator.
+  if (auto *ETI = dyn_cast<EnumTypeInfo>(SubstitutedTI)) {
+    if (ETI->getNumCases() == 0)
+      return true;
+    if (ETI->getNumCases() == 1) {
+      if (ETI->getCases()[0].TR == nullptr)
+        return true;
+      auto CaseTypes = getFieldTypesInContext(Builder, UnsubstitutedTR, 1);
+      if (!CaseTypes)
+        return std::nullopt;
+      auto &Case = (*CaseTypes)[0];
+      if (Case.Indirect)
+        return false;
+      if (!Case.TR)
+        return true;
+      return isStaticallyEmpty(Case.TR, &ETI->getCases()[0].TI, TC, Depth + 1);
+    }
+    return false;
+  }
+
+  return false;
+}
+
+// Compute spare bits for a fixed-layout multi-payload enum case using its
+// unsubstituted type. IRGen derives spare bits from the unsubstituted payload
+// type, where class-bound archetypes expose no spare bits even when the
+// concrete substitution is a native class.
+// Returns std::nullopt on recursion limit or invalid/missing metadata.
+static std::optional<BitMask>
+getUnsubstitutedSpareBits(const TypeRef *UnsubstitutedTR,
+                          const TypeInfo *SubstitutedTI,
+                          TypeConverter &TC,
+                          bool &hasAddrOnly,
+                          int Depth = 0) {
+  if (Depth > remote::defaultTypeRecursionLimit || !UnsubstitutedTR ||
+      !SubstitutedTI)
+    return std::nullopt;
+  if (UnsubstitutedTR->isConcrete())
+    return SubstitutedTI->getSpareBits(TC, hasAddrOnly);
+
+  if (isa<GenericTypeParameterTypeRef>(UnsubstitutedTR) ||
+      isa<DependentMemberTypeRef>(UnsubstitutedTR))
+    return BitMask::zeroMask(SubstitutedTI->getSize());
+
+  auto &Builder = TC.getBuilder();
+
+  if (isa<ReferenceTypeInfo>(SubstitutedTI))
+    return SubstitutedTI->getSpareBits(TC, hasAddrOnly);
+
+  if (auto *RTI = dyn_cast<RecordTypeInfo>(SubstitutedTI)) {
+    switch (RTI->getRecordKind()) {
+    case RecordKind::Tuple: {
+      auto *TTR = dyn_cast<TupleTypeRef>(UnsubstitutedTR);
+      if (!TTR || TTR->getElements().size() != RTI->getFields().size())
+        return std::nullopt;
+      auto mask = BitMask::oneMask(RTI->getSize());
+      for (size_t i = 0; i < TTR->getElements().size(); ++i) {
+        auto &Field = RTI->getFields()[i];
+        auto submask = getUnsubstitutedSpareBits(
+            TTR->getElements()[i], &Field.TI, TC, hasAddrOnly, Depth + 1);
+        if (!submask)
+          return std::nullopt;
+        mask.andMask(*submask, Field.Offset);
+      }
+      return mask;
+    }
+    case RecordKind::Struct: {
+      auto FieldTypes = getFieldTypesInContext(Builder, UnsubstitutedTR,
+                                               RTI->getFields().size());
+      if (!FieldTypes)
+        return std::nullopt;
+      auto mask = BitMask::oneMask(RTI->getSize());
+      for (size_t i = 0; i < FieldTypes->size(); ++i) {
+        auto &Field = RTI->getFields()[i];
+        auto submask = getUnsubstitutedSpareBits((*FieldTypes)[i].TR, &Field.TI,
+                                                 TC, hasAddrOnly, Depth + 1);
+        if (!submask)
+          return std::nullopt;
+        mask.andMask(*submask, Field.Offset);
+      }
+      return mask;
+    }
+    default:
+      return RTI->getSpareBits(TC, hasAddrOnly);
+    }
+  }
+
+  if (auto *ATI = dyn_cast<ArrayTypeInfo>(SubstitutedTI)) {
+    if (ATI->getElementCount() == 0)
+      return BitMask::zeroMask(ATI->getSize());
+    if (ATI->getElementCount() > MaxLoadableFixedArraySize) {
+      hasAddrOnly = true;
+      return BitMask::zeroMask(ATI->getSize());
+    }
+    auto *BA = dyn_cast<BuiltinFixedArrayTypeRef>(UnsubstitutedTR);
+    if (!BA)
+      return std::nullopt;
+    auto elemMask = getUnsubstitutedSpareBits(
+        BA->getElementType(), ATI->getElementTypeInfo(), TC, hasAddrOnly,
+        Depth + 1);
+    if (!elemMask)
+      return std::nullopt;
+    return maskArraySpareBits(ATI->getSize(),
+                              ATI->getElementTypeInfo()->getStride(),
+                              *elemMask);
+  }
+
+  if (auto *ETI = dyn_cast<EnumTypeInfo>(SubstitutedTI)) {
+    if (ETI->getNumCases() == 1 && ETI->getCases()[0].TR != nullptr &&
+        ETI->getSize() <= ETI->getCases()[0].TI.getSize()) {
+      auto CaseTypes = getFieldTypesInContext(Builder, UnsubstitutedTR, 1);
+      if (!CaseTypes)
+        return std::nullopt;
+      auto &Case = (*CaseTypes)[0];
+      if (Case.Indirect)
+        return ETI->getSpareBits(TC, hasAddrOnly);
+      return getUnsubstitutedSpareBits(Case.TR, &ETI->getCases()[0].TI, TC,
+                                       hasAddrOnly, Depth + 1);
+    }
+    return ETI->getSpareBits(TC, hasAddrOnly);
+  }
+
+  if (auto *BTI = dyn_cast<BorrowTypeInfo>(SubstitutedTI)) {
+    if (BTI->usesValueRepresentation()) {
+      auto *BB = dyn_cast<BuiltinBorrowTypeRef>(UnsubstitutedTR);
+      if (!BB)
+        return std::nullopt;
+      return getUnsubstitutedSpareBits(BB->getReferentType(),
+                                       BTI->getReferentTypeInfo(), TC,
+                                       hasAddrOnly, Depth + 1);
+    }
+    return BTI->getSpareBits(TC, hasAddrOnly);
+  }
+
+  return SubstitutedTI->getSpareBits(TC, hasAddrOnly);
+}
+
 class EnumTypeInfoBuilder {
   TypeConverter &TC;
   unsigned Size, Alignment, NumExtraInhabitants;
@@ -2367,9 +2679,10 @@ public:
                         remote::TypeInfoProvider *ExternalTypeInfo) {
     // Count various categories of cases:
     unsigned NonPayloadCases = 0; // `case a`
-    unsigned NonGenericEmptyPayloadCases = 0; // `case a(Void)` or `case b(Never)`
-    unsigned NonGenericNonEmptyPayloadCases = 0; // `case a(Int)` or `case d([Int?])`
-    unsigned GenericPayloadCases = 0; // `case a(T)` or `case a([String : (Int, T)])`
+    unsigned EmptyPayloadCases = 0; // `case a(Void)` or `case b(Empty<T>)`
+    unsigned EffectivePayloadCases = 0; // `case a(Int)` or `case b(T)`
+    // Whether each case, in field order, has a payload for layout purposes.
+    std::vector<bool> HasEffectivePayload;
 
     // For a single-payload enum, this is the only payload
     const TypeRef *LastPayloadCaseTR = nullptr;
@@ -2384,6 +2697,7 @@ public:
     for (auto Case : Fields) {
       if (Case.TR == nullptr) {
         ++NonPayloadCases;
+        HasEffectivePayload.push_back(false);
         addCase(Case.Name);
       } else {
         auto *CaseTR = getCaseTypeRef(Case);
@@ -2393,35 +2707,41 @@ public:
           // We don't have typeinfo; something is very broken.
           markInvalid("no type info for single enum case", CaseTR);
           return nullptr;
-      	} else if (Case.Indirect) {
-      	  // An indirect case is non-empty (it stores a pointer)
-      	  // and acts like a non-generic (because the pointer has spare bits)
-      	  ++NonGenericNonEmptyPayloadCases;
-          LastPayloadCaseTR = CaseTR;
-        } else if (Case.Generic && !isa<ReferenceTypeInfo>(CaseTI)) {
-          // We never consider spare bits from generic cases of value types.
-          // Generic references DO still get spare bits, because the value of
-          // the actual type is just the reference and that is not generic.
-          ++GenericPayloadCases;
-          LastPayloadCaseTR = CaseTR;
-        } else if (CaseTI->getSize() == 0) {
-      	  // Needed to distinguish a "single-payload enum"
-      	  // whose only case is empty.
-          ++NonGenericEmptyPayloadCases;
+        }
+        // An indirect case stores a pointer, so it is never empty.
+        bool IsEmpty = false;
+        if (!Case.Indirect && CaseTI->getSize() == 0) {
+          // IRGen lays out a zero-sized payload case as a no-payload case if
+          // it is statically empty before generic substitution, which determines
+          // whether the enum uses no-payload, single-payload, or multi-payload
+          // layout and how extra inhabitants are computed. A payload that is
+          // only zero-sized after substituting a generic parameter stays a
+          // payload case so all instantiations share one layout strategy.
+          if (!Case.Generic) {
+            IsEmpty = true;
+          } else {
+            auto empty = isStaticallyEmpty(Case.UnsubstitutedTR, CaseTI, TC);
+            if (!empty) {
+              markInvalid("unable to determine if enum case is statically empty",
+                          CaseTR);
+              return nullptr;
+            }
+            IsEmpty = *empty;
+          }
+        }
+        if (IsEmpty) {
+          ++EmptyPayloadCases;
         } else {
-          // Finally, we consider spare bits from regular payloads and generic
-          // payloads of reference types.
-          ++NonGenericNonEmptyPayloadCases;
+          ++EffectivePayloadCases;
           LastPayloadCaseTR = CaseTR;
         }
+        HasEffectivePayload.push_back(!IsEmpty);
         addCase(Case.Name, CaseTR, CaseTI, Case.Indirect ? Case.TR : nullptr);
       }
     }
-    // For determining a layout strategy, cases w/ empty payload are treated the
-    // same as cases with no payload, and generic cases are always considered
-    // non-empty.
-    unsigned EffectiveNoPayloadCases = NonPayloadCases + NonGenericEmptyPayloadCases;
-    unsigned EffectivePayloadCases = GenericPayloadCases + NonGenericNonEmptyPayloadCases;
+    // For determining a layout strategy, cases w/ statically empty payload are
+    // treated the same as cases with no payload.
+    unsigned EffectiveNoPayloadCases = NonPayloadCases + EmptyPayloadCases;
 
     if (Cases.empty()) {
       return TC.makeTypeInfo<EmptyEnumTypeInfo>(Cases);
@@ -2429,11 +2749,11 @@ public:
 
     // `Kind` is used when dumping data, so it reflects how the enum was
     // declared in source; the various *TypeInfo classes mentioned below reflect
-    // the in-memory layout, which may be different because non-generic cases
-    // with zero-sized payloads get treated for layout purposes as non-payload
+    // the in-memory layout, which may be different because cases with
+    // statically empty payloads get treated for layout purposes as non-payload
     // cases.
     EnumKind Kind;
-    switch (GenericPayloadCases + NonGenericEmptyPayloadCases + NonGenericNonEmptyPayloadCases) {
+    switch (EffectivePayloadCases + EmptyPayloadCases) {
     case 0: Kind = EnumKind::NoPayloadEnum; break;
     case 1: Kind = EnumKind::SinglePayloadEnum; break;
     default: Kind = EnumKind::MultiPayloadEnum; break;
@@ -2490,7 +2810,7 @@ public:
         Size = 4;
         NumExtraInhabitants = std::numeric_limits<uint32_t>::max() - EffectiveNoPayloadCases + 1;
       }
-      if (NonGenericEmptyPayloadCases > 0) {
+      if (EmptyPayloadCases > 0) {
         // This enum uses no-payload layout, but the source actually does
         // have payloads (they're just all zero-sized).
         // If this is really a single-payload or multi-payload enum, we
@@ -2547,9 +2867,11 @@ public:
     // payload case.
     //
 
-    // Do we have a fixed layout?
+    // Do we have a fixed layout? IRGen reflection metadata emits a
+    // BuiltinTypeDescriptor for a multi-payload enum iff it uses fixed layout
+    // (including generic enums whose payloads are all fixed-size).
     auto FixedDescriptor = TC.getBuilder().getBuiltinTypeDescriptor(TR);
-    if (!FixedDescriptor || GenericPayloadCases > 0) {
+    if (!FixedDescriptor) {
       // This is a "dynamic multi-payload enum".  For example,
       // this occurs with generics such as:
       // ```
@@ -2588,10 +2910,8 @@ public:
         EffectivePayloadCases);
     }
 
-    // This is a multi-payload enum that:
-    //  * Has no generic cases
-    //  * Has at least two cases with non-zero payload size
-    //  * Has a descriptor stored as BuiltinTypeInfo
+    // This is a fixed-layout multi-payload enum with at least two effective
+    // payload cases and a BuiltinTypeDescriptor.
     Size = FixedDescriptor->Size;
     // If the descriptor doesn't know its alignment, let EnumTypeInfoBuilder
     // calculate it.
@@ -2612,17 +2932,35 @@ public:
     if (Stride == 0)
       Stride = 1;
 
-    // Compute the spare bit mask and determine if we have any address-only fields
+    // Compute the spare bit mask from the payload cases, and determine if we
+    // have any address-only fields.
     auto localSpareBitMask = BitMask::oneMask(Size);
     bool hasAddrOnly = false;
-    for (auto Case : Cases) {
-      if (Case.TR != 0) {
-      	auto submask = Case.TI.getSpareBits(TC, hasAddrOnly);
-      	localSpareBitMask.andMask(submask, 0);
+    assert(Cases.size() == Fields.size() &&
+           Cases.size() == HasEffectivePayload.size());
+    for (size_t i = 0; i < Cases.size(); ++i) {
+      auto &Case = Cases[i];
+      if (HasEffectivePayload[i]) {
+        if (Fields[i].Generic && !Fields[i].Indirect) {
+          auto submask = getUnsubstitutedSpareBits(Fields[i].UnsubstitutedTR,
+                                                   &Case.TI, TC, hasAddrOnly);
+          if (!submask) {
+            markInvalid("unable to determine spare bits for enum case", Case.TR);
+            return nullptr;
+          }
+          localSpareBitMask.andMask(*submask, 0);
+        } else {
+          auto submask = Case.TI.getSpareBits(TC, hasAddrOnly);
+          localSpareBitMask.andMask(submask, 0);
+        }
       }
     }
 
-    if (localSpareBitMask.isZero() || hasAddrOnly) {
+    // LoadableTypeInfo in IRGen is always bitwise-takable, so a non-bitwise-
+    // takable FixedDescriptor implies an address-only enum (including generic
+    // `unowned T` where T: AnyObject) that uses no spare bits.
+    if (localSpareBitMask.isZero() || hasAddrOnly ||
+        Borrowability == BitwiseBorrowability::None) {
       // Simple tag-only layout does not use spare bits.
       // Either:
       // * There are no spare bits, or

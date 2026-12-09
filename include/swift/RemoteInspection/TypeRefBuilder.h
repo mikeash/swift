@@ -327,17 +327,20 @@ struct FieldTypeInfo {
   std::string Name;
   int Value;
   const TypeRef *TR;
+  const TypeRef *UnsubstitutedTR;
   bool Indirect;
   bool Generic;
   bool Artificial;
 
   FieldTypeInfo()
-      : Name(""), Value(0), TR(nullptr), Indirect(false), Generic(false),
-        Artificial(false) {}
+      : Name(""), Value(0), TR(nullptr), UnsubstitutedTR(nullptr),
+        Indirect(false), Generic(false), Artificial(false) {}
   FieldTypeInfo(const std::string &Name, int Value, const TypeRef *TR,
-                bool Indirect, bool Generic, bool Artificial = false)
-      : Name(Name), Value(Value), TR(TR), Indirect(Indirect), Generic(Generic),
-        Artificial(Artificial) {}
+                bool Indirect, bool Generic, bool Artificial = false,
+                const TypeRef *UnsubstitutedTR = nullptr)
+      : Name(Name), Value(Value), TR(TR),
+        UnsubstitutedTR(UnsubstitutedTR ? UnsubstitutedTR : TR),
+        Indirect(Indirect), Generic(Generic), Artificial(Artificial) {}
 
   static FieldTypeInfo forEmptyCase(std::string Name, int Value) {
     return FieldTypeInfo(Name, Value, nullptr, false, false);
@@ -1615,6 +1618,7 @@ private:
   // TypeRefBuilder struct, to isolate its template-ness from the rest of
   // TypeRefBuilder.
   unsigned PointerSize;
+  bool ObjCInterop = false;
   RefDemangler TypeRefDemangler;
   UnderlyingTypeReader OpaqueUnderlyingTypeReader;
 
@@ -1641,6 +1645,7 @@ public:
       : Flavor(flavor), TC(*this), EDF(externalDescriptorFinder),
         RDF(*this, externalCache),
         PointerSize(sizeof(typename Runtime::StoredPointer)),
+        ObjCInterop(Runtime::ObjCInterop),
         TypeRefDemangler([this, &reader](RemoteRef<char> string,
                                          bool useOpaqueTypeSymbolicReferences)
                              -> Demangle::Node * {
@@ -1743,7 +1748,8 @@ public:
                                    StringRef Protocol) {
     return RDF.lookupTypeWitness(MangledTypeName, Member, Protocol);
   }
-  const TypeRef *lookupSuperclass(const TypeRef *TR);
+  const TypeRef *lookupSuperclass(const TypeRef *TR,
+                                  bool AllowNonConcrete = false);
 
   std::unique_ptr<FieldDescriptorBase>
   getFieldDescriptor(const TypeRef *TR);
@@ -1778,6 +1784,8 @@ private:
   std::optional<uint64_t> multiPayloadEnumPointerMask;
 
 public:
+  bool hasObjCInterop() const { return ObjCInterop; }
+
   /// Retrieve the MPE pointer mask from the target
   // If it can't read it, it will make an educated guess
   // Note: This is a pointer-sized value stored in a uint64_t

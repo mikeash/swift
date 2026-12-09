@@ -249,9 +249,11 @@ public:
   static bool deepEquals(const TypeRef *lhs, const TypeRef *rhs);
 
   const TypeRef *subst(TypeRefBuilder &Builder,
-                       const GenericArgumentMap &Subs) const;
+                       const GenericArgumentMap &Subs,
+                       bool AllowNonConcrete = false) const;
 
-  std::optional<GenericArgumentMap> getSubstMap() const;
+  std::optional<GenericArgumentMap>
+  getSubstMap(bool AllowNonConcrete = false) const;
 
   virtual ~TypeRef() = default;
 
@@ -836,6 +838,14 @@ public:
     return TR->getKind() == TypeRefKind::Metatype;
   }
 };
+
+/// Returns true if the metatype of \p InstanceTR has an empty representation no
+/// matter how its type parameters are substituted. Like HasSingletonMetatype in
+/// SIL type lowering, only a type parameter, or a metatype of one, can have a
+/// non-empty representation that substitution must preserve. The metatype of a
+/// class is also non-empty, but TypeConverter handles it independently of the
+/// representation recorded in the MetatypeTypeRef.
+bool hasSubstitutionIndependentSingletonMetatype(const TypeRef *InstanceTR);
 
 class ExistentialMetatypeTypeRef final : public TypeRef {
   const TypeRef *InstanceType;
