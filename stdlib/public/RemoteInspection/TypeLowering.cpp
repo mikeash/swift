@@ -1045,11 +1045,20 @@ public:
   BitMask getSpareBits(TypeConverter &TC, bool &hasAddrOnly) const override {
     // Walk the child cases to set `hasAddrOnly` correctly.
     for (auto Case : getCases()) {
-      if (Case.TR != 0) {
-	auto submask = Case.TI.getSpareBits(TC, hasAddrOnly);
-      }
+      if (Case.TR != 0)
+        (void)Case.TI.getSpareBits(TC, hasAddrOnly);
     }
-    return BitMask::zeroMask(getSize());
+    // The payload area holds no spare bits. In the tag, the bits above those
+    // needed to number the inhabited tags are spare.
+    unsigned PayloadSize = getPayloadSize();
+    if (getSize() <= PayloadSize)
+      return BitMask::zeroMask(getSize());
+    unsigned TagSize = getSize() - PayloadSize;
+    auto mask = BitMask::oneMask(getSize());
+    mask.keepOnlyMostSignificantBits(TagSize * 8);
+    mask.andNotMask(BitMask(TagSize, maskForCount(getNumInhabitedTags())),
+                    PayloadSize);
+    return mask;
   }
 
   bool projectEnumValue(remote::MemoryReader &reader,
@@ -1065,6 +1074,9 @@ public:
                             &tag)) {
       return false;
     }
+    // Strip the spare tag bits, which a containing enum may be using for its
+    // own tag.
+    tag &= maskForCount(getNumInhabitedTags());
     if (tag > ValueWitnessFlags::MaxNumExtraInhabitants) {
       return false;
     } else if (tag < PayloadCount) {
