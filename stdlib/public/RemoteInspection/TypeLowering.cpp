@@ -1104,7 +1104,6 @@ public:
     unsigned long PayloadSize = getPayloadSize();
     unsigned PayloadCount = NumEffectivePayloadCases;
     unsigned NumCases = getNumCases();
-    unsigned TagSize = getSize() - PayloadSize;
     unsigned tag = 0;
     if (!reader.readInteger(address + PayloadSize,
                             getSize() - PayloadSize,
@@ -1127,15 +1126,14 @@ public:
       }
       *CaseIndex = PayloadCount + payloadTag;
     } else {
-      unsigned payloadTagCount = (1U << (TagSize * 8U)) - 1;
-      unsigned maxValidTag = (NumCases - PayloadCount) / payloadTagCount + PayloadCount;
+      unsigned CasesPerTag = 1U << (PayloadSize * 8U);
       unsigned payloadTag = 0;
-      if (tag > maxValidTag
+      if (tag >= getNumInhabitedTags()
           || !reader.readInteger(address, PayloadSize, &payloadTag)) {
         return false;
       }
-      unsigned ComputedCase = PayloadCount
-        + (tag - PayloadCount) * payloadTagCount + payloadTag;
+      uint64_t ComputedCase = (uint64_t)PayloadCount
+        + (uint64_t)(tag - PayloadCount) * CasesPerTag + payloadTag;
       if (ComputedCase >= NumCases) {
         return false;
       }
